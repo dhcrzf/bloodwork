@@ -31,3 +31,7 @@ A process's CPU is a share of one thread, so one busy on four threads reads 400.
 ## Code
 
 `app/parse.blood` reads the text of `/proc` files, `sample.blood` takes a reading on its own thread, `state.blood` handles input, and `view.blood` draws. `app/native/host.c` asks NVIDIA's library about the GPU. Run the tests with `blood test app`.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,109 @@
+/// `bloodwork`: a system monitor in a window.
+///
+/// A sampler thread owns the readings and answers each request with a copy, because some sensors
+/// take tens of milliseconds to answer and drawing must not wait for them.
+namespace bloodwork
+
+const USAGE: str = "usage: bloodwork [--size WxH] [--filter TEXT] [--warm N]\n\n  --size WxH     open at this size (1360x900)\n  --filter TEXT  start with this filter and its first match selected\n  --warm N       take N quick readings before opening, so the charts start full\n"
+
+struct Args { w: f32 = 1360.0, h: f32 = 900.0, warm: u64 = 0, filter: str = "", pick: bool = false }
+
+/// `None` when the command line makes no sense. The window host reads its own flags
+/// (`--headless-render FILE --frames N`), so those pass.
+fn parse_args(words: Vec<str>) -> Option<Args> {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let value = words.get_cloned(i + 1) ?? return .None
+        match words[i] {
+            "--size" => {
+                let wh = value.split("x")
+                if wh.len() != 2 { return .None }
+                a.w = (std.num.parse_u64(wh[0]) ?? return .None).to_f32()
+                a.h = (std.num.parse_u64(wh[1]) ?? return .None).to_f32()
+            }
+            "--warm" => a.warm = std.num.parse_u64(value) ?? return .None
+            "--filter" => { a.filter = value.clone(); a.pick = true }
+            "--headless-render" | "--frames" => {}
+            _ => return .None
+        }
+        i += 2
+    }
+    .Some(a)
+}
+
+/// Answers every request with a fresh reading until the window closes `ask`.
+fn sampler(ask: std.sync.Channel<u8>, out: std.sync.Channel<Machine>, home: str, warm: u64) needs { std.sys.Fs, std.sys.Clock, Host } {
+    let m = Machine.open(home)
+    m.sample()
+    for _ in 0..warm { std.sys.Clock.sleep(std.time.millis(60)); m.sample() }
+    loop {
+        let more = try { let _ = ask.recv()?; true } catch { std.sync.ChannelClosed {} => false }
+        if !more { return }
+        m.sample()
+        let _ = out.try_send(m.clone())
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, Host } {
+        let .Some(args) = parse_args(std.os.args()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let ask: std.sync.Channel<u8> = std.sync.Channel.new(1)
+        let out: std.sync.Channel<Machine> = std.sync.Channel.new(1)
+        let warm = args.warm
+        let code: u8 = 0
+        scope {
+            let work = fork { sampler(ask, out, home, warm) }
+            code = window(args, ask, out)
+            std.sync.Channel.close(ask)
+            std.tasks.Task.join_ok(move work)
+        }
+        std.sync.Channel.release(move ask)
+        std.sync.Channel.release(move out)
+        code
+    }
+}
+
+fn window(args: Args, ask: std.sync.Channel<u8>, out: std.sync.Channel<Machine>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let s = App { m: Machine {}, pal: Palette.from_theme(""), w: args.w, h: args.h, filter: args.filter.clone() }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let fonts = ui.app.FontSet.new()
+    fonts.add(FACE_STRONG, "JetBrainsMono Nerd Font", 3)
+    r.set_fonts(move fonts)
+    // The first reading comes before the window, so it never opens empty.
+    let _ = ask.try_send(1)
+    s.take(out.recv() ?? return 1)
+    if args.pick { s.step(0) }
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(args.w, args.h), min: .Some(ui.app.Size.new(480.0, 420.0)) }
+        capacity: 2048
+    }
+    let opened = false
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "bloodwork", spec)
+            sh.on_change { info => Msg.Resized(info) }
+            if !s.paused { sh.every("tick", std.time.millis(if s.m.samples < 4 { 250 } else { s.every_ms }), .Tick) }
+        },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds =>
+            if msg is .Tick {
+                if !s.waiting && ask.try_send(1) is .Ok(_) { s.waiting = true; cmds.after(std.time.millis(110), .Collect) }
+            } else if msg is .Collect {
+                match move out.try_recv() {
+                    .Ok(m) => { s.waiting = false; s.take(move m) }
+                    .Err(_) => cmds.after(std.time.millis(60), .Collect)
+                }
+            } else {
+                s.on(move msg, mut cmds)
+            }
+        },
+    ) {
+        if !opened && !r.is_open(ui.app.MAIN) { return 2 }
+        opened = true
+    }
+    0
+}

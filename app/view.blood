@@ -1,0 +1,646 @@
+/// The window, drawn from `App`. Panels are flat and share one background, parted by hairlines.
+namespace bloodwork
+
+const HEAD_H: f32 = 48.0
+const TITLE_H: f32 = 52.0
+const TOOLS_H: f32 = 44.0
+const COLS_H: f32 = 26.0
+const FOOT_H: f32 = 30.0
+pub const ROW_H: f32 = 26.0
+const PAD: f32 = 20.0
+/// The most of a command line a row shows. Browsers pass thousands of characters, all of which
+/// would be laid out again on every reading.
+const CMD_MAX: u64 = 140
+const SIDE_W: f32 = 380.0
+const DETAIL_W: f32 = 340.0
+const GUTTER: f32 = 36.0
+
+/// Points between two readings in a chart `w` wide: enough for the history to fill it.
+fn step(w: f32) -> f32 { std.f32.max(5.0, w / (HISTORY.to_f32() - 1.0)) }
+
+/// Where everything goes for a window size: one place, so scrolling and drawing agree.
+@derive(Copy)
+pub struct Plan {
+    /// Memory and GPU sit beside the CPU, not under it.
+    pub wide: bool
+    pub cpu_w: f32
+    pub cpu_h: f32
+    pub core_h: f32
+    /// Height of the memory and GPU row when it's under the CPU, 0 when it's beside it.
+    pub pair_h: f32
+    /// Height of the network, disk, drives and sensors row, 0 when there's no room.
+    pub strip_h: f32
+    pub detail: bool
+    pub list_w: f32
+    pub list_h: f32
+}
+
+pub fn Plan.of(s: App) -> Plan {
+    let wide = s.w >= 1080.0
+    let cores = s.m.cores.len().to_f32()
+    let core_h: f32 = if cores <= 8.0 { 10.0 } else if cores <= 16.0 { 7.0 } else if cores <= 40.0 && s.h >= 780.0 { 4.0 } else if cores <= 64.0 { 3.0 } else { 2.0 }
+    let cpu_h = TITLE_H + 100.0 + 10.0 + cores * core_h + 28.0
+    let pair_h: f32 = if wide { 0.0 } else { 156.0 }
+    let left = s.h - HEAD_H - cpu_h - pair_h - TOOLS_H - COLS_H - FOOT_H
+    let strip_h: f32 = if left >= 156.0 + 7.0 * ROW_H { 156.0 } else { 0.0 }
+    let detail = s.picked_index() is .Some(_) && s.w >= 700.0
+    Plan {
+        wide, cpu_w: if wide { s.w - SIDE_W } else { s.w }, cpu_h, core_h, pair_h, strip_h, detail
+        list_w: if detail { s.w - DETAIL_W } else { s.w }
+        list_h: std.f32.max(ROW_H, left - strip_h)
+    }
+}
+
+pub fn filter_id() -> ui.Id { ui.key("root").child("procs").child("table").child("tools").child("filter") }
+
+/// This frame's text styles.
+@derive(Copy)
+struct Type {
+    text: ui.StyleId
+    strong: ui.StyleId
+    dim: ui.StyleId
+    dim_right: ui.StyleId
+    faint: ui.StyleId
+    small: ui.StyleId
+    small_right: ui.StyleId
+    big: ui.StyleId
+}
+
+const SIZE: f32 = 12.5
+/// Registered in `main` as the bold of the desktop's monospace font.
+pub const FACE_STRONG: u8 = ui.FACE_USER
+
+fn mono(size: f32, align: ui.TextAlign) -> ui.Font { ui.Font.aligned(size, ui.FACE_MONO, align) }
+
+fn ink(font: ui.Font, c: ui.Color) -> ui.Style { ui.Style { font, color: .Some(c), text_trim: .Cap, skip_text_measure: true } }
+
+fn Type.of(p: Palette, mut v: ui.View<Msg>) -> Type {
+    Type {
+        text: v.style(ink(mono(SIZE, .Left), p.text))
+        strong: v.style(ink(ui.Font.sized(13.0, FACE_STRONG), p.text))
+        dim: v.style(ink(mono(SIZE, .Left), p.dim))
+        dim_right: v.style(ink(mono(SIZE, .Right), p.dim))
+        faint: v.style(ink(mono(SIZE, .Left), p.faint))
+        small: v.style(ink(mono(11.0, .Left), p.dim))
+        small_right: v.style(ink(mono(10.0, .Right), p.faint))
+        big: v.style(ink(ui.Font.sized(30.0, FACE_STRONG), p.text))
+    }
+}
+
+/// How many characters of the 12.5-point monospace text fit in `w` points.
+fn fits(w: f32) -> u64 { if w <= 0.0 { 0 } else { (w / (SIZE * 0.6)).to_u64() } }
+
+/// `s` cut to `n` characters, ending in `…` when something is missing.
+pub fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let count: u64 = 0
+    let cut: u64 = 0
+    for i in 0..s.len() {
+        if !s.is_char_boundary(i) { continue }
+        if count + 1 == n { cut = i }
+        count += 1
+    }
+    if count <= n { return s.clone() }
+    if n == 0 { "" } else { "${s[..cut]}…" }
+}
+
+fn percent(f: f32) -> str { "${fixed(f * 100.0, 0)}%" }
+
+pub fn draw(s: App, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let plan = Plan.of(s)
+    let t = Type.of(p, mut v)
+    let root = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    shortcuts(s, mut v)
+    v.col("root", ui.Box { w: .Fixed(s.w), h: .Fixed(s.h), style: root }) { mut v =>
+        header(s, t, mut v)
+        rule(p, "r0", mut v)
+        v.row("top", ui.Box { h: .Fixed(plan.cpu_h - 1.0) }) { mut v =>
+            cpu_panel(s, plan, t, mut v)
+            if plan.wide {
+                upright(p, "r", mut v)
+                v.col("side", ui.Box { h: .Fill }) { mut v =>
+                    let half = (plan.cpu_h - 2.0) / 2.0
+                    mem_panel(s, t, SIDE_W - 1.0, half, mut v)
+                    rule(p, "r", mut v)
+                    gpu_panel(s, t, SIDE_W - 1.0, half, mut v)
+                }
+            }
+        }
+        if plan.pair_h > 0.0 {
+            rule(p, "r1", mut v)
+            v.row("pair", ui.Box { h: .Fixed(plan.pair_h - 1.0) }) { mut v =>
+                mem_panel(s, t, s.w / 2.0 - 1.0, plan.pair_h - 1.0, mut v)
+                upright(p, "r", mut v)
+                gpu_panel(s, t, s.w / 2.0, plan.pair_h - 1.0, mut v)
+            }
+        }
+        if plan.strip_h > 0.0 {
+            rule(p, "r2", mut v)
+            v.row("strip", ui.Box { h: .Fixed(plan.strip_h - 1.0) }) { mut v => strip(s, plan, t, mut v) }
+        }
+        rule(p, "r3", mut v)
+        v.row("procs", ui.Box { h: .Fixed(TOOLS_H + COLS_H + plan.list_h - 1.0) }) { mut v =>
+            v.col("table", ui.Box { w: .Fixed(plan.list_w), h: .Fill }) { mut v =>
+                tools(s, plan.list_w, t, mut v)
+                table(s, plan, t, mut v)
+            }
+            if plan.detail { detail(s, plan, t, mut v) }
+        }
+        footer(s, t, mut v)
+    }
+}
+
+fn shortcuts(s: App, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Up, ui.Mods {}, .Move(-1))
+    v.key(.Down, ui.Mods {}, .Move(1))
+    v.key(.PageUp, ui.Mods {}, .Move(-12))
+    v.key(.PageDown, ui.Mods {}, .Move(12))
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .OpenFilter)
+    if s.typing { v.key(.Enter, ui.Mods {}, .KeepFilter); return }
+    v.key(.Char { ch: '/' }, ui.Mods {}, .OpenFilter)
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Move(-1))
+    v.key(.Char { ch: 'j' }, ui.Mods {}, .Move(1))
+    v.key(.Char { ch: 't' }, ui.Mods {}, .Tree)
+    v.key(.Char { ch: 'c' }, ui.Mods {}, .Sort(.Cpu))
+    v.key(.Char { ch: 'm' }, ui.Mods {}, .Sort(.Mem))
+    v.key(.Char { ch: 'g' }, ui.Mods {}, .Sort(.Vram))
+    v.key(.Char { ch: 'n' }, ui.Mods {}, .Sort(.Name))
+    v.key(.Char { ch: 'p' }, ui.Mods {}, .Pause)
+    v.key(.Char { ch: 'q' }, ui.Mods {}, .Quit)
+    v.key(.Char { ch: 'x' }, ui.Mods {}, .Ask(.End))
+    v.key(.Delete, ui.Mods {}, .Ask(.End))
+    if s.asking is .Some(sig) { v.key(.Enter, ui.Mods {}, .Send(sig)) }
+}
+
+fn rule(p: Palette, key: str, mut v: ui.View<Msg>) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+fn upright(p: Palette, key: str, mut v: ui.View<Msg>) {
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+/// A small flat button. `on` marks the chosen one of a group, or a switch that's on.
+fn chip(p: Palette, key: str, label: str, on: bool, mut v: ui.View<Msg>, move msg: Msg) {
+    let base = ui.Style { font: mono(12.0, .Center), radius: 5.0, text_trim: .Cap, pad: ui.Insets.xy(9.0, 0.0), hover_bg: .Some(p.raised), hover_color: .Some(p.text) }
+    let st = if on { ui.Style { bg: .Some(p.raised), color: .Some(p.text), ..base } } else { ui.Style { bg: .Some(p.bg), color: .Some(p.dim), ..base } }
+    v.button_box(key, label, .Fixed(label.len().to_f32() * 7.2 + 20.0), .Fixed(24.0), v.style(st), move msg)
+}
+
+fn header(s: App, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    v.row("head", ui.Box { h: .Fixed(HEAD_H - 1.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        v.canvas_static("pulse", ui.Size { w: 30.0, h: 18.0 }) { mut c =>
+            let beat = [(0.0f32, 10.0f32), (7.0, 10.0), (10.0, 6.0), (13.0, 17.0), (17.0, 1.0), (20.5, 12.0), (22.5, 10.0), (30.0, 10.0)]
+            for i in 1..beat.len() {
+                c.line(ui.canvas.Pt.new(beat[i - 1].0, beat[i - 1].1), ui.canvas.Pt.new(beat[i].0, beat[i].1), ui.canvas.StrokeStyle { width: 1.8, ink: p.cpu, caps: ui.CAP_ROUND })
+            }
+        }
+        v.text("name", "bloodwork", t.strong)
+        if s.w >= 760.0 {
+            v.text("where", "  ${s.m.host}   Linux ${s.m.kernel}   up ${span(s.m.uptime)}", t.dim)
+        }
+        v.space()
+        v.row("pace", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            for ms in [500i64, 1000, 2000, 5000] {
+                let label = if ms == 500 { "0.5s" } else { "${ms / 1000}s" }
+                chip(p, label, label, s.every_ms == ms && !s.paused, mut v, .Every(ms))
+            }
+        }
+        chip(p, "pause", if s.paused { "Resume" } else { "Pause" }, s.paused, mut v, .Pause)
+    }
+}
+
+/// A panel's first line: its reading in large type, then what it is and the details.
+fn title(t: Type, reading: str, name: str, about: str, mut v: ui.View<Msg>) {
+    v.row("title", ui.Box { h: .Fixed(TITLE_H), align: .Center, gap: 12.0 }) { mut v =>
+        v.text_box("reading", reading, .Fixed(76.0), .Fixed(24.0), t.big)
+        v.col("what", ui.Box { gap: 7.0 }) { mut v =>
+            v.text("name", name, t.strong)
+            v.text("about", about, t.dim)
+        }
+    }
+}
+
+/// Lines across a chart at its quarters.
+fn grid_lines(p: Palette, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let c = p.line.with_alpha(0.55)
+    for i in 0..=4u64 {
+        let y = std.f32.min(h - 1.0, std.f32.round(h * i.to_f32() / 4.0))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, 1.0), fill: c })
+    }
+}
+
+/// A filled line of `r`'s readings with the newest at the right edge. `down` hangs it from the top.
+fn area(key: str, r: Ring, w: f32, h: f32, top: f32, c: ui.Color, down: bool, mut v: ui.View<Msg>) {
+    let gap = step(w)
+    let n = std.num.min(r.v.len(), (w / gap).to_u64() + 1)
+    let from = r.v.len() - n
+    let x_of = w - (n.to_f32() - 1.0) * gap
+    let pts: Vec<ui.canvas.Pt> = []
+    for i in 0..n {
+        let f = if top > 0.0 { ui.clamp01(r.v[from + i] / top) } else { 0.0 }
+        let tall = f * (h - 2.0)
+        pts.push(ui.canvas.Pt.new(x_of + i.to_f32() * gap, if down { 1.0 + tall } else { h - 1.0 - tall }))
+    }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let base: f32 = if down { 0.0 } else { h }
+        for i in 1..pts.len() {
+            let a = pts[i - 1]
+            let b = pts[i]
+            let ca = c.with_alpha(0.06 + 0.34 * std.f32.abs(base - a.y) / h)
+            let cb = c.with_alpha(0.06 + 0.34 * std.f32.abs(base - b.y) / h)
+            let foot = c.with_alpha(0.04)
+            v.tri(ui.engine.tri_inst(a.x, a.y, b.x, b.y, a.x, base, ca, cb, foot, 1.0, ui.engine.NO_CLIP, 0))
+            v.tri(ui.engine.tri_inst(b.x, b.y, b.x, base, a.x, base, cb, foot, foot, 1.0, ui.engine.NO_CLIP, 0))
+        }
+        v.canvas_static("line", ui.Size { w, h }) { mut k =>
+            for i in 1..pts.len() { k.line(pts[i - 1], pts[i], ui.canvas.StrokeStyle { width: 1.5, ink: c, caps: ui.CAP_ROUND }) }
+        }
+    }
+}
+
+fn cpu_panel(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let w = plan.cpu_w - PAD * 2.0 - GUTTER
+    let temp = s.m.cpu_temp()
+    let about = s.m.cpu_name.clone()
+    if s.m.mhz > 0 { about.push("   ${fixed(s.m.mhz.to_f32() / 1000.0, 1)} GHz") }
+    if temp > 0.0 { about.push("   ${fixed(temp, 0)}°C") }
+    if plan.cpu_w >= 640.0 { about.push("   load ${s.m.load}") }
+    v.col("cpu", ui.Box { w: .Fixed(plan.cpu_w), h: .Fill, pad: ui.Insets.xy(PAD, 6.0) }) { mut v =>
+        title(t, percent(s.m.cpu.last()), "CPU", about, mut v)
+        v.row("chart", ui.Box { h: .Fixed(100.0) }) { mut v =>
+            v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(100.0) }) { mut v =>
+                grid_lines(p, w, 100.0, mut v)
+                area("area", s.m.cpu, w, 100.0, 1.0, p.cpu, false, mut v)
+            }
+            v.col("scale", ui.Box { w: .Fixed(GUTTER), h: .Fill, justify: .SpaceBetween }) { mut v =>
+                for mark in ["100", "50", "0"] { v.text_box(mark, mark, .Fill, .Fixed(8.0), t.small_right) }
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed(10.0))
+        v.row("cores", ui.Box { h: .Hug }) { mut v =>
+            heat(s, plan.core_h, w, mut v)
+            let all = s.m.cores.len()
+            let big = if s.m.big_cores < all { s.m.big_cores } else { 0 }
+            v.col("kinds", ui.Box { w: .Fixed(GUTTER), h: .Fill }) { mut v =>
+                if big > 0 {
+                    v.text_box("p", "P", .Fill, .Fixed(big.to_f32() * plan.core_h), t.small_right)
+                    v.text_box("e", "E", .Fill, .Fixed((all - big).to_f32() * plan.core_h), t.small_right)
+                } else {
+                    v.text_box("n", "x$all", .Fill, .Fill, t.small_right)
+                }
+            }
+        }
+    }
+}
+
+/// Every thread's load over time: a row per thread, brighter when busier, on the chart's time axis.
+fn heat(s: App, row_h: f32, w: f32, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let cores = s.m.cores.len()
+    let gap = step(w)
+    v.col("heat", ui.Box { w: .Fixed(w), h: .Fixed(cores.to_f32() * row_h) }) { mut v =>
+        for c in 0..cores {
+            let r = s.m.cores[c].v
+            let y = c.to_f32() * row_h
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, row_h - 1.0), fill: p.line.with_alpha(0.35) })
+            let n = std.num.min(r.len(), (w / gap).to_u64())
+            for i in 0..n {
+                let load = r[r.len() - 1 - i]
+                if load < 0.02 { continue }
+                let shade = std.f32.sqrt(load)
+                let fill = if load > 0.75 { ui.Color.mix_srgb(p.cpu, p.text, (load - 0.75) * 2.4) } else { p.cpu.with_alpha(shade) }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - (i + 1).to_f32() * gap, y, gap - 1.0, row_h - 1.0), fill })
+            }
+        }
+        v.spacer("fill", .Fill, .Fill)
+    }
+}
+
+/// A bar split into colored shares of its width.
+fn bar(p: Palette, key: str, w: f32, h: f32, shares: Vec<(f32, ui.Color)>, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(p.line), radius: 2.0, clip_children: true }) }) { mut v =>
+        for i in 0..shares.len() {
+            let (f, c) = shares[i]
+            v.rect("s$i", ui.Box { w: .Fixed(ui.clamp01(f) * w), h: .Fill, style: v.style(ui.Style { bg: .Some(c) }) })
+            v.spring_size()
+        }
+    }
+}
+
+/// A color and what it stands for.
+fn legend(t: Type, key: str, c: ui.Color, label: str, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.rect("c", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(c), radius: 1.5 }) })
+        v.text("l", label, t.small)
+    }
+}
+
+fn mem_panel(s: App, t: Type, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let m = s.m
+    let inner = w - PAD * 2.0
+    let whole = std.f32.max(1.0, m.mem_total.to_f32())
+    let cache = ui.Color.over_srgb(p.bg, p.mem, 0.38)
+    let chart_h = h - TITLE_H - 6.0 - 52.0
+    v.col("mem", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.xy(PAD, 6.0) }) { mut v =>
+        title(t, percent(m.mem.last()), "Memory", "${size(m.mem_used)} of ${size(m.mem_total)}", mut v)
+        area("area", m.mem, inner, chart_h, 1.0, p.mem, false, mut v)
+        v.spacer("gap", .Fill, .Fixed(8.0))
+        bar(p, "bar", inner, 6.0, [(m.mem_used.to_f32() / whole, p.mem), (m.mem_cache.to_f32() / whole, cache)], mut v)
+        v.row("key", ui.Box { h: .Fixed(24.0), align: .Center, gap: 16.0 }) { mut v =>
+            legend(t, "used", p.mem, "used", mut v)
+            legend(t, "cache", cache, "cache ${size(m.mem_cache)}", mut v)
+            if m.swap_total > 0 { v.space(); v.text("swap", "swap ${size(m.swap_used)} of ${size(m.swap_total)}", t.small) }
+        }
+    }
+}
+
+fn gpu_panel(s: App, t: Type, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let inner = w - PAD * 2.0
+    v.col("gpu", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.xy(PAD, 6.0) }) { mut v =>
+        if s.m.gpu is .Some(g) {
+            title(t, percent(g.load.last()), "GPU", "${g.name}   ${g.temp}°C   ${fixed(g.watts, 0)} W", mut v)
+            area("area", g.load, inner, h - TITLE_H - 6.0 - 52.0, 1.0, p.gpu, false, mut v)
+            v.spacer("gap", .Fill, .Fixed(8.0))
+            bar(p, "bar", inner, 6.0, [(g.used.to_f32() / std.f32.max(1.0, g.total.to_f32()), p.gpu)], mut v)
+            v.row("key", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                legend(t, "vram", p.gpu, "VRAM ${size(g.used)} of ${size(g.total)}", mut v)
+                v.space()
+                v.text("fan", "fan ${g.fan}%", t.small)
+            }
+        } else {
+            title(t, "–", "GPU", "No NVIDIA GPU found", mut v)
+        }
+    }
+}
+
+/// The largest reading a chart `w` points wide shows, at least `floor`.
+fn peak(r: Ring, w: f32, floor: f32) -> f32 {
+    let n = std.num.min(r.v.len(), (w / step(w)).to_u64() + 1)
+    let top = floor
+    for i in r.v.len() - n..r.v.len() { if r.v[i] > top { top = r.v[i] } }
+    top
+}
+
+/// Two rates back to back: `a` rises from the middle, `b` hangs under it, on one scale.
+fn flow_panel(s: App, t: Type, key: str, name: str, about: str, f: Flow, labels: (str, str), c: ui.Color, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let inner = w - PAD * 2.0
+    let half = std.f32.floor((h - 62.0) / 2.0)
+    let top = std.f32.max(peak(f.a, inner, 65536.0), peak(f.b, inner, 65536.0))
+    let soft = ui.Color.over_srgb(p.bg, c, 0.6)
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed(46.0), align: .Center, gap: 10.0 }) { mut v =>
+            v.text("name", name, t.strong)
+            if w > 330.0 { v.text("about", about, t.dim) }
+            v.space()
+            legend(t, "a", c, "${labels.0} ${size(f.a.last().to_u64())}/s", mut v)
+            legend(t, "b", soft, "${labels.1} ${size(f.b.last().to_u64())}/s", mut v)
+        }
+        area("up", f.a, inner, half, top, c, false, mut v)
+        v.rect("mid", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        area("down", f.b, inner, half, top, soft, true, mut v)
+    }
+}
+
+fn strip(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let h = plan.strip_h - 1.0
+    let side: f32 = if plan.wide { SIDE_W } else { 0.0 }
+    let sensors_w: f32 = if s.w >= 1400.0 { 210.0 } else { 0.0 }
+    let w = std.f32.floor((s.w - side - sensors_w) / 2.0)
+    flow_panel(s, t, "net", "Network", s.m.net_name, s.m.net, ("down", "up"), p.net, w, h, mut v)
+    upright(p, "r1", mut v)
+    flow_panel(s, t, "disk", "Disk", "all drives", s.m.disk, ("read", "write"), p.disk, w - 1.0, h, mut v)
+    if sensors_w > 0.0 {
+        upright(p, "r3", mut v)
+        v.col("sensors", ui.Box { w: .Fixed(sensors_w - 1.0), h: .Fill, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(46.0), align: .Center }) { mut v => v.text("name", "Sensors", t.strong) }
+            for i in 0..std.num.min(s.m.sensors.len(), 5) {
+                let x = s.m.sensors[i]
+                v.row_ix(i, ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
+                    v.text("l", x.label, t.small)
+                    v.space()
+                    v.text("v", if x.fan { "${fixed(x.value, 0)} rpm" } else { "${fixed(x.value, 0)}°C" }, t.small)
+                }
+            }
+        }
+    }
+    if side > 0.0 {
+        upright(p, "r2", mut v)
+        v.col("drives", ui.Box { w: .Fixed(side - 1.0), h: .Fill, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(46.0), align: .Center }) { mut v => v.text("name", "Drives", t.strong) }
+            for i in 0..std.num.min(s.m.drives.len(), 5) {
+                let d = s.m.drives[i]
+                let full = d.used.to_f32() / d.total.to_f32()
+                v.row_ix(i, ui.Box { h: .Fixed(20.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("l", clip(d.path, 18), .Fixed(124.0), .Fixed(18.0), t.small)
+                    bar(p, "b", 90.0, 4.0, [(full, if full > 0.9 { p.cpu } else { p.dim })], mut v)
+                    v.space()
+                    v.text("v", "${size(d.used)} of ${size(d.total)}", t.small)
+                }
+            }
+        }
+    }
+}
+
+fn tools(s: App, w: f32, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    v.row("tools", ui.Box { h: .Fixed(TOOLS_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        v.text("name", "Processes", t.strong)
+        v.text("count", "${s.rows.len()}", t.dim)
+        v.space()
+        chip(p, "tree", "Tree", s.tree, mut v, .Tree)
+        chip(p, "kernel", "Kernel", s.kernel, mut v, .Kernel)
+        let box_w = std.f32.min(210.0, std.f32.max(110.0, w - 310.0))
+        let edge = ui.Style { font: mono(SIZE, .Left), color: .Some(p.text), bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0) }
+        if s.typing {
+            let st = v.style(ui.Style { border: .Some(p.dim), ..edge })
+            v.field("filter", "Filter processes", s.filter, ui.FieldSpec { w: .Fixed(box_w), h: .Fixed(26.0), style: st }) { move x => Msg.Filter(move x) }
+        } else {
+            let empty = s.filter.is_empty()
+            let st = v.style(ui.Style { color: .Some(if empty { p.faint } else { p.text }), hover_border: .Some(p.dim), text_trim: .Cap, ..edge })
+            v.button_box("open", if empty { "/ to filter" } else { clip(s.filter, fits(box_w - 20.0)) }, .Fixed(box_w), .Fixed(26.0), st, .OpenFilter)
+        }
+    }
+}
+
+/// The columns that fit in a table `w` points wide. `cmd` is what's left for the command line.
+@derive(Copy)
+struct Cols { name: f32, cmd: f32, user: f32, threads: f32, vram: f32, chart: f32 }
+
+const COL_GAP: f32 = 14.0
+const PID_W: f32 = 60.0
+const NUM_W: f32 = 62.0
+/// Readings in a table row's small chart.
+const SPARK: u64 = 48
+
+fn Cols.of(w: f32, gpu: bool) -> Cols {
+    let c = Cols {
+        name: if w >= 760.0 { 200.0 } else { 0.0 }, cmd: 0.0
+        user: if w >= 860.0 { 84.0 } else { 0.0 }, threads: if w >= 720.0 { 58.0 } else { 0.0 }
+        vram: if w >= 640.0 && gpu { NUM_W } else { 0.0 }, chart: if w >= 560.0 { SPARK.to_f32() * 3.0 } else { 0.0 }
+    }
+    let used = PAD * 2.0 + PID_W + NUM_W * 2.0 + COL_GAP * 3.0
+    for x in [c.user, c.threads, c.vram, c.chart] { if x > 0.0 { used += x + COL_GAP } }
+    let left = w - used
+    if c.name == 0.0 { c.name = left } else if left - c.name - COL_GAP >= 110.0 { c.cmd = left - c.name - COL_GAP } else { c.name = left }
+    c
+}
+
+/// A column's name, which sorts by it. The arrow shows the current sort and its direction.
+fn column(s: App, key: Key, label: str, w: f32, right: bool, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let on = s.sort == key
+    let text = if on { "$label ${if s.flipped { "↑" } else { "↓" }}" } else { label.clone() }
+    let st = ui.Style { font: mono(11.0, if right { .Right } else { .Left }), color: .Some(if on { p.text } else { p.faint }), bg: .Some(p.bg), hover_bg: .Some(p.bg), pressed_bg: .Some(p.bg), hover_color: .Some(p.text), pad: ui.Insets.zero(), text_trim: .Cap }
+    v.button_box(label, text, .Fixed(w), .Fixed(COLS_H - 2.0), v.style(st), .Sort(key))
+}
+
+fn table(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let c = Cols.of(plan.list_w, s.m.gpu is .Some(_))
+    v.row("cols", ui.Box { h: .Fixed(COLS_H), align: .Center, gap: COL_GAP, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        column(s, .Pid, "pid", PID_W, false, mut v)
+        column(s, .Name, "name", c.name, false, mut v)
+        if c.cmd > 0.0 { v.text_box("cmd", "command", .Fixed(c.cmd), .Fixed(18.0), v.style(ink(mono(11.0, .Left), p.faint))) }
+        if c.user > 0.0 { column(s, .User, "user", c.user, false, mut v) }
+        if c.threads > 0.0 { column(s, .Threads, "threads", c.threads, true, mut v) }
+        if c.vram > 0.0 { column(s, .Vram, "vram", c.vram, true, mut v) }
+        column(s, .Mem, "memory", NUM_W, true, mut v)
+        if c.chart > 0.0 { v.spacer("chart", .Fixed(c.chart), .Fixed(1.0)) }
+        column(s, .Cpu, "cpu", NUM_W, true, mut v)
+    }
+    let first = (s.scroll / ROW_H).to_u64()
+    let count = s.rows.len()
+    let end = std.num.min(count, first + (plan.list_h / ROW_H).to_u64() + 2)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - s.scroll, sticky: .None, count }
+    let h = plan.list_h - 1.0
+    v.stack("view", ui.Box { w: .Fixed(plan.list_w), h: .Fixed(h) }) { mut v =>
+        let picked = s.picked_index()
+        let quiet = v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(ui.Color.over_srgb(p.bg, p.text, 0.045)), pressed_bg: .Some(p.raised) })
+        let chosen = v.style(ui.Style { bg: .Some(p.raised) })
+        v.list("list", ui.Box { h: .Fixed(h) }, at) { mut v =>
+            for i in first..end {
+                let r = s.rows[i]
+                process(s, s.m.procs[r.ix], r.depth, c, t, i, if picked == .Some(r.ix) { chosen } else { quiet }, mut v)
+            }
+        }
+        if count == 0 { v.text_box("none", "No process matches “${s.filter}”", .Fill, .Fixed(60.0), v.style(ink(mono(SIZE, .Center), p.dim))) }
+        // How far down the list this is.
+        let all = count.to_f32() * ROW_H
+        if all > h {
+            let long = std.f32.max(24.0, h * h / all)
+            v.col("track", ui.Box { h: .Fill, align: .End }) { mut v =>
+                v.spacer("over", .Fixed(3.0), .Fixed((h - long) * s.scroll / (all - h)))
+                v.rect("thumb", ui.Box { w: .Fixed(3.0), h: .Fixed(long), style: v.style(ui.Style { bg: .Some(p.faint), radius: 1.5 }) })
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll(dy)), _ => .Pass } }
+}
+
+fn process(s: App, x: Proc, depth: u64, c: Cols, t: Type, ix: u64, style: ui.StyleId, mut v: ui.View<Msg>) {
+    let p = s.pal
+    v.row_ix(ix, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: COL_GAP, pad: ui.Insets.xy(PAD, 0.0), style }) { mut v =>
+        v.on_click(.Select(x.pid))
+        v.text_box("pid", "${x.pid}", .Fixed(PID_W), .Fixed(18.0), t.faint)
+        let shown = ""
+        for _ in 0..std.num.min(depth, 12) { shown.push("  ") }
+        if depth > 0 { shown.push("└ ") }
+        shown.push(x.name)
+        v.text_box("name", clip(shown, fits(c.name)), .Fixed(c.name), .Fixed(18.0), t.text)
+        if c.cmd > 0.0 { v.text_box("cmd", clip(x.cmd, std.num.min(CMD_MAX, fits(c.cmd))), .Fixed(c.cmd), .Fixed(18.0), t.faint) }
+        if c.user > 0.0 { v.text_box("user", clip(x.user, fits(c.user)), .Fixed(c.user), .Fixed(18.0), t.dim) }
+        if c.threads > 0.0 { v.text_box("thr", "${x.threads}", .Fixed(c.threads), .Fixed(18.0), t.dim_right) }
+        if c.vram > 0.0 { v.text_box("vram", if x.vram > 0 { size(x.vram) } else { "" }, .Fixed(c.vram), .Fixed(18.0), t.dim_right) }
+        v.text_box("mem", size(x.rss), .Fixed(NUM_W), .Fixed(18.0), t.dim_right)
+        if c.chart > 0.0 { spark(p, x.hist, c.chart, mut v) }
+        let tint = v.style(ink(mono(SIZE, .Right), if x.cpu < 0.005 { p.faint } else { ui.Color.mix_srgb(p.text, p.cpu, ui.clamp01(x.cpu * 1.5)) }))
+        v.text_box("cpu", fixed(x.cpu * 100.0, 1), .Fixed(NUM_W), .Fixed(18.0), tint)
+    }
+}
+
+/// A process's recent CPU use as bars. One thread kept busy fills the height.
+fn spark(p: Palette, r: Ring, w: f32, mut v: ui.View<Msg>) {
+    v.col("spark", ui.Box { w: .Fixed(w), h: .Fixed(16.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 15.0, w, 1.0), fill: p.line })
+        for i in 0..std.num.min(r.v.len(), SPARK) {
+            let f = r.v[r.v.len() - 1 - i]
+            if f < 0.005 { continue }
+            let tall = std.f32.max(1.0, std.f32.sqrt(ui.clamp01(f)) * 15.0)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - (i + 1).to_f32() * 3.0, 16.0 - tall, 2.0, tall), fill: p.heat(f) })
+        }
+        v.spacer("fill", .Fill, .Fill)
+    }
+}
+
+fn state_name(c: u8) -> str {
+    match c { 'R' => "running", 'S' => "sleeping", 'D' => "waiting for disk", 'T' | 't' => "paused", 'Z' => "zombie", 'I' => "idle", _ => "unknown" }
+}
+
+fn detail(s: App, plan: Plan, t: Type, mut v: ui.View<Msg>) {
+    let p = s.pal
+    let .Some(ix) = s.picked_index() else { return }
+    let .Some(k) = s.picked else { return }
+    let x = s.m.procs[ix]
+    let inner = DETAIL_W - 1.0 - PAD * 2.0
+    let all_h = TOOLS_H + COLS_H + plan.list_h - 1.0
+    upright(p, "edge", mut v)
+    v.col("detail", ui.Box { w: .Fixed(DETAIL_W - 1.0), h: .Fixed(all_h), pad: ui.Insets.xy(PAD, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.row("title", ui.Box { h: .Fixed(TOOLS_H), align: .Center }) { mut v =>
+            v.text_box("name", clip(x.name, 28), .Fill, .Fixed(20.0), t.strong)
+            v.text("cpu", "${fixed(x.cpu * 100.0, 1)}%", v.style(ink(ui.Font.sized(13.0, FACE_STRONG), p.cpu)))
+        }
+        // The question replaces the buttons, so a second click in the same place can't answer it.
+        if s.asking is .Some(sig) {
+            v.text_box("ask", if sig == .Kill { "Force quit? Unsaved work is lost." } else { "Ask ${clip(x.name, 18)} to quit?" }, .Fill, .Fixed(22.0), t.text)
+            v.row("answer", ui.Box { h: .Fixed(32.0), gap: 6.0 }) { mut v =>
+                chip(p, "no", "Cancel", true, mut v, .Escape)
+                v.space()
+                let st = ui.Style { font: mono(12.0, .Center), radius: 5.0, text_trim: .Cap, bg: .Some(p.cpu), hover_bg: .Some(ui.Color.mix_srgb(p.cpu, p.text, 0.15)), color: .Some(p.bg), pad: ui.Insets.zero() }
+                v.button_box("yes", if sig == .Kill { "Force quit" } else { "Quit it" }, .Fixed(96.0), .Fixed(24.0), v.style(st), .Send(sig))
+            }
+        } else {
+            v.row("acts", ui.Box { h: .Fixed(32.0), gap: 6.0 }) { mut v =>
+                chip(p, "end", "Quit", true, mut v, .Ask(.End))
+                chip(p, "kill", "Force quit", true, mut v, .Ask(.Kill))
+                if x.state == 'T' { chip(p, "go", "Resume", true, mut v, .Send(.Resume)) } else { chip(p, "stop", "Pause", true, mut v, .Send(.Stop)) }
+            }
+        }
+        let top = std.f32.max(1.0, peak(x.hist, inner, 0.0))
+        area("area", x.hist, inner, 44.0, top, p.cpu, false, mut v)
+        rule(p, "r", mut v)
+        v.spacer("gap", .Fill, .Fixed(8.0))
+        let facts = [("memory", size(x.rss)), ("vram", if x.vram > 0 { size(x.vram) } else { "none" }), ("state", state_name(x.state)), ("user", x.user.clone()),
+            ("pid", "${x.pid}, started by ${x.ppid}"), ("threads", "${x.threads}, nice ${x.nice}"), ("running", span(if s.m.uptime > x.start / 100 { s.m.uptime - x.start / 100 } else { 0 })),
+            ("program", if k.exe.is_empty() { "not readable" } else { k.exe.clone() }), ("folder", if k.cwd.is_empty() { "not readable" } else { k.cwd.clone() }), ("command", x.cmd.clone())]
+        for i in 0..facts.len() {
+            v.row_ix(i, ui.Box { h: .Fixed(20.0), align: .Center }) { mut v =>
+                v.text_box("k", facts[i].0, .Fixed(72.0), .Fixed(18.0), t.faint)
+                v.text_box("v", clip(facts[i].1, fits(inner - 72.0)), .Fixed(inner - 72.0), .Fixed(18.0), t.text)
+            }
+        }
+    }
+}
+
+fn footer(s: App, t: Type, mut v: ui.View<Msg>) {
+    rule(s.pal, "r4", mut v)
+    v.row("foot", ui.Box { h: .Fixed(FOOT_H - 1.0), align: .Center, gap: 18.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if !s.note.is_empty() { v.text("note", s.note, t.text); return }
+        let hints = [("↑↓", "select"), ("/", "filter"), ("t", "tree"), ("c m g n", "sort"), ("x", "quit process"), ("p", "pause"), ("q", "close")]
+        for i in 0..hints.len() {
+            if s.w < 760.0 && i > 3 { break }
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("k", hints[i].0, t.small)
+                v.text("l", hints[i].1, v.style(ink(mono(11.0, .Left), s.pal.faint)))
+            }
+        }
+    }
+}

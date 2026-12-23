@@ -1,0 +1,382 @@
+/// One reading of the machine per tick, and the short history the charts draw.
+namespace bloodwork
+
+shareable extern service Host {
+    fn gpu_name(mut out: [u8]) -> u64 = "bw_gpu_name";
+    fn gpu(mut out: [u64]) -> u64 = "bw_gpu";
+    fn gpu_procs(mut out: [u64]) -> u64 = "bw_gpu_procs";
+    fn disk_space(path: [u8], mut out: [u64]) -> u64 = "bw_disk_space";
+}
+
+/// Readings a chart keeps, and readings a process row keeps.
+pub const HISTORY: u64 = 260
+pub const PROC_HISTORY: u64 = 64
+/// `/proc` counts CPU time in hundredths of a second on every architecture.
+const HZ: f32 = 100.0
+const PAGE: u64 = 4096
+
+/// The last readings of one value, oldest first.
+pub struct Ring { pub v: Vec<f32> = [] }
+
+pub fn Ring.push(mut r: Ring, x: f32, cap: u64) {
+    if r.v.len() >= cap { r.v.drop_front(1) }
+    r.v.push(x)
+}
+
+pub fn Ring.last(r: Ring) -> f32 { if r.v.len() == 0 { 0.0 } else { r.v[r.v.len() - 1] } }
+
+/// A pair of byte counters read as rates: down and up, or read and write.
+pub struct Flow {
+    pub a: Ring = Ring {}
+    pub b: Ring = Ring {}
+    priv last: Option<(u64, u64)> = .None
+}
+
+pub fn Flow.push(mut f: Flow, now: (u64, u64), secs: f32) {
+    if f.last is .Some(was) && secs > 0.0 {
+        let a = if now.0 > was.0 { (now.0 - was.0).to_f32() / secs } else { 0.0 }
+        let b = if now.1 > was.1 { (now.1 - was.1).to_f32() / secs } else { 0.0 }
+        f.a.push(a, HISTORY)
+        f.b.push(b, HISTORY)
+    }
+    f.last = .Some(now)
+}
+
+pub struct Proc {
+    pub pid: u64
+    pub ppid: u64 = 0
+    /// When it started, in ticks since boot. A pid with another start is another process.
+    pub start: u64 = 0
+    pub name: str = ""
+    pub cmd: str = ""
+    pub user: str = ""
+    pub state: u8 = '?'
+    pub nice: i64 = 0
+    pub threads: u64 = 0
+    pub rss: u64 = 0
+    pub vram: u64 = 0
+    /// Share of one thread, so a program busy on four reads 4.0.
+    pub cpu: f32 = 0.0
+    pub hist: Ring = Ring {}
+    priv ticks: u64 = 0
+    priv seen: bool = true
+}
+
+pub struct Gpu {
+    pub name: str = ""
+    pub load: Ring = Ring {}
+    pub used: u64 = 0
+    pub total: u64 = 0
+    pub temp: u64 = 0
+    pub watts: f32 = 0.0
+    pub limit: f32 = 0.0
+    pub fan: u64 = 0
+    pub mhz: u64 = 0
+}
+
+pub struct Drive { pub path: str, pub used: u64, pub total: u64 }
+
+/// A temperature or fan to show: its label and the file that holds it.
+pub struct Sensor { pub label: str, pub path: str, pub fan: bool = false, pub value: f32 = 0.0 }
+
+pub struct Machine {
+    pub host: str = ""
+    pub kernel: str = ""
+    pub uptime: u64 = 0
+    pub load: str = ""
+    pub cpu_name: str = ""
+    pub cpu: Ring = Ring {}
+    pub cores: Vec<Ring> = []
+    /// How many of `cores` are performance threads on a hybrid CPU, 0 on any other.
+    pub big_cores: u64 = 0
+    pub mhz: u64 = 0
+    pub mem_total: u64 = 0
+    pub mem_used: u64 = 0
+    pub mem_cache: u64 = 0
+    pub swap_total: u64 = 0
+    pub swap_used: u64 = 0
+    pub mem: Ring = Ring {}
+    pub gpu: Option<Gpu> = .None
+    pub net: Flow = Flow {}
+    pub net_name: str = ""
+    pub disk: Flow = Flow {}
+    pub drives: Vec<Drive> = []
+    pub sensors: Vec<Sensor> = []
+    pub procs: Vec<Proc> = []
+    pub samples: u64 = 0
+    /// The desktop theme's `colors.toml`, read each time so a theme change shows at once.
+    pub theme: str = ""
+    priv theme_path: str = ""
+    priv users: Map<u64, str> = Map.new()
+    priv nics: Vec<str> = []
+    priv disks: Vec<str> = []
+    priv ticks: Vec<Ticks> = []
+    priv at_ns: u64 = 0
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Reads `path` into `buf`. False when it's gone or not ours to read, which is ordinary for a
+/// process that just exited.
+priv fn slurp(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    try { std.sys.Fs.read_into(path, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_line(path: str) -> str needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    if slurp(path, mut b) { text_of(b.view_of()) } else { "" }
+}
+
+priv fn read_number(path: str, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    if slurp(path, mut buf) { digits(buf.view_of(), 0, buf.len()) } else { 0 }
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    try { [e.name.clone() for e in std.sys.Fs.list(dir)?] } catch { std.sys.IoError { .. } => [] }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// `13th Gen Intel(R) Core(TM) i9-13900K` as `Core i9-13900K`.
+pub fn short_cpu(name: str) -> str {
+    let s = name.replace("(R)", "").replace("(TM)", "").replace(" Processor", "").replace(" CPU", "")
+    if (try s.find("Intel ")).ok() is .Some(i) { s = s[i + 6..].clone() }
+    if (try s.find(" @")).ok() is .Some(i) { s = s[..i].clone() }
+    if (try s.find("-Core")).ok() is .Some(i) {
+        let cut = i
+        while cut > 0 && s.byte(cut - 1) != ' ' { cut -= 1 }
+        s = s[..cut].clone()
+    }
+    s.trim()
+}
+
+/// What doesn't change while the program runs.
+pub fn Machine.open(home: str) -> Machine needs { std.sys.Fs, Host } {
+    let m = Machine {}
+    for dir in ["$home/.local/state/omarchy", "$home/.config/omarchy"] {
+        let path = "$dir/current/theme/colors.toml"
+        if m.theme_path.is_empty() && exists(path) { m.theme_path = path }
+    }
+    m.host = read_line("/proc/sys/kernel/hostname")
+    m.kernel = read_line("/proc/sys/kernel/osrelease")
+    if slurp("/proc/cpuinfo", mut m.buf) {
+        let b = m.buf.view_of()
+        let at: u64 = 0
+        while at < b.len() {
+            let end = line_end(b, at)
+            if end > at + 13 && b[at..at + 10].eq("model name") {
+                m.cpu_name = short_cpu(text_of(b[at + 12..end]))
+                break
+            }
+            at = end + 1
+        }
+    }
+    if slurp("/sys/devices/cpu_core/cpus", mut m.buf) { m.big_cores = parse_cpu_list(m.buf.view_of()) }
+    if slurp("/etc/passwd", mut m.buf) { m.users = parse_passwd(m.buf.view_of()) }
+    // Real hardware only: bridges, tunnels and containers would count the same bytes twice.
+    m.nics = [n.clone() for n in names_in("/sys/class/net") if exists("/sys/class/net/$n/device")]
+    m.disks = [n.clone() for n in names_in("/sys/block") if exists("/sys/block/$n/device")]
+    for n in m.nics { if read_line("/sys/class/net/$n/operstate") == "up" { m.net_name = n.clone() } }
+    m.find_sensors()
+    let name: [u8; 96] = [0; 96]
+    let n = Host.gpu_name(mut name)
+    if n > 0 { m.gpu = .Some(Gpu { name: text_of(name[..n]).replace("NVIDIA ", "").replace("GeForce ", "") }) }
+    m
+}
+
+priv fn Machine.find_sensors(mut m: Machine) needs { std.sys.Fs } {
+    let drives: u64 = 0
+    let dirs = names_in("/sys/class/hwmon")
+    dirs.sort()
+    for d in dirs {
+        let dir = "/sys/class/hwmon/$d"
+        match read_line("$dir/name") {
+            "coretemp" | "k10temp" | "zenpower" => m.sensors.push(Sensor { label: "CPU", path: "$dir/temp1_input" })
+            "nvme" => {
+                drives += 1
+                m.sensors.push(Sensor { label: "NVMe $drives", path: "$dir/temp1_input" })
+            }
+            "amdgpu" => m.sensors.push(Sensor { label: "GPU", path: "$dir/temp1_input" })
+            _ => {}
+        }
+        for i in 1..=8u64 {
+            let path = "$dir/fan${i}_input"
+            if read_number(path, mut m.buf) > 0 { m.sensors.push(Sensor { label: "Fan $i", path, fan: true }) }
+        }
+    }
+    m.sensors.sort_by_key { s => (sensor_rank(s), s.label.clone()) }
+}
+
+/// The CPU first, then other temperatures, then fans.
+priv fn sensor_rank(s: Sensor) -> u64 { if s.fan { 2 } else if s.label == "CPU" { 0 } else { 1 } }
+
+/// The CPU temperature, 0 when no sensor reports one.
+pub fn Machine.cpu_temp(m: Machine) -> f32 {
+    for s in m.sensors { if s.label == "CPU" { return s.value } }
+    0.0
+}
+
+/// Takes one reading. Rates cover the time since the one before.
+pub fn Machine.sample(mut m: Machine) needs { std.sys.Fs, std.sys.Clock, Host } {
+    let now = std.sys.Clock.now()
+    let secs = if m.at_ns == 0 { 0.0 } else { (now - m.at_ns).to_f32() / 1000000000.0 }
+    m.at_ns = now
+    m.sample_cpu()
+    m.sample_memory()
+    if slurp("/proc/net/dev", mut m.buf) { let t = parse_net(m.buf.view_of(), m.nics); m.net.push(t, secs) }
+    if slurp("/proc/diskstats", mut m.buf) { let t = parse_disks(m.buf.view_of(), m.disks); m.disk.push(t, secs) }
+    if slurp("/proc/uptime", mut m.buf) { m.uptime = digits(m.buf.view_of(), 0, m.buf.len()) }
+    let load = read_line("/proc/loadavg").split(" ")
+    if load.len() > 2 { m.load = "${load[0]} ${load[1]} ${load[2]}" }
+    for x in mut m.sensors {
+        // Motherboard and drive sensors keep a CPU busy for tens of milliseconds, so they're read
+        // less often than the CPU's own.
+        if m.samples % 5 != 0 && x.label != "CPU" { continue }
+        let n = read_number(x.path, mut m.buf).to_f32()
+        x.value = if x.fan { n } else { n / 1000.0 }
+    }
+    // Free space moves slowly, and asking a sleeping disk can wake it.
+    if m.samples % 15 == 0 { m.sample_drives() }
+    m.sample_procs(secs)
+    m.sample_gpu()
+    if !m.theme_path.is_empty() { m.theme = read_line(m.theme_path) }
+    m.samples += 1
+}
+
+priv fn Machine.sample_cpu(mut m: Machine) needs { std.sys.Fs } {
+    if !slurp("/proc/stat", mut m.buf) { return }
+    let now = parse_cpu(m.buf.view_of())
+    if m.ticks.len() == now.len() && now.len() > 0 {
+        m.cpu.push(now[0].since(m.ticks[0]), HISTORY)
+        while m.cores.len() + 1 < now.len() { m.cores.push(Ring {}) }
+        for i in 1..now.len() { m.cores[i - 1].push(now[i].since(m.ticks[i]), HISTORY) }
+    }
+    let fastest: u64 = 0
+    for i in 1..now.len() {
+        let khz = read_number("/sys/devices/system/cpu/cpu${i - 1}/cpufreq/scaling_cur_freq", mut m.buf)
+        if khz > fastest { fastest = khz }
+    }
+    m.mhz = fastest / 1000
+    m.ticks = move now
+}
+
+priv fn Machine.sample_memory(mut m: Machine) needs { std.sys.Fs } {
+    if !slurp("/proc/meminfo", mut m.buf) { return }
+    let b = m.buf.view_of()
+    let total = parse_kb(b, "MemTotal")
+    let free = parse_kb(b, "MemFree")
+    let available = parse_kb(b, "MemAvailable")
+    let swap = parse_kb(b, "SwapTotal")
+    let swap_free = parse_kb(b, "SwapFree")
+    m.mem_total = total
+    m.mem_used = if total > available { total - available } else { 0 }
+    m.mem_cache = if available > free { available - free } else { 0 }
+    m.swap_total = swap
+    m.swap_used = if swap > swap_free { swap - swap_free } else { 0 }
+    m.mem.push(if total == 0 { 0.0 } else { m.mem_used.to_f32() / total.to_f32() }, HISTORY)
+}
+
+priv fn Machine.sample_drives(mut m: Machine) needs { std.sys.Fs, Host } {
+    if !slurp("/proc/mounts", mut m.buf) { return }
+    let paths = parse_mounts(m.buf.view_of())
+    m.drives.clear()
+    for p in paths {
+        let out: [u64; 2] = [0; 2]
+        if Host.disk_space(p, mut out) == 1 && out[1] > 0 { m.drives.push(Drive { path: p.clone(), used: out[0], total: out[1] }) }
+    }
+    m.drives.sort_by { a, b => b.total.cmp(a.total) }
+}
+
+priv fn Machine.sample_gpu(mut m: Machine) needs { Host } {
+    let g = std.mem.replace(mut m.gpu, .None)
+    let .Some(gpu) = move g else { return }
+    let r: [u64; 8] = [0; 8]
+    if Host.gpu(mut r) == 1 {
+        gpu.load.push(r[0].to_f32() / 100.0, HISTORY)
+        gpu.used = r[1]
+        gpu.total = r[2]
+        gpu.temp = r[3]
+        gpu.watts = r[4].to_f32() / 1000.0
+        gpu.limit = r[5].to_f32() / 1000.0
+        gpu.fan = r[6]
+        gpu.mhz = r[7]
+    }
+    m.gpu = .Some(move gpu)
+    let out: [u64; 512] = [0; 512]
+    let n = Host.gpu_procs(mut out)
+    let held: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        // A process that draws and computes is listed twice with the same total.
+        let was = held.get_cloned(out[i * 2]) ?? 0
+        if out[i * 2 + 1] > was { held.insert(out[i * 2], out[i * 2 + 1]) }
+    }
+    for p in mut m.procs { p.vram = held.get_cloned(p.pid) ?? 0 }
+}
+
+/// Updates every process in place, so each keeps its history, and drops those that exited.
+priv fn Machine.sample_procs(mut m: Machine, secs: f32) needs { std.sys.Fs } {
+    let known: Map<u64, u64> = Map.with_capacity(m.procs.len())
+    for i in 0..m.procs.len() {
+        m.procs[i].seen = false
+        known.insert(m.procs[i].pid, i)
+    }
+    for name in names_in("/proc") {
+        if name.byte(0) < '0' || name.byte(0) > '9' { continue }
+        if !slurp("/proc/$name/stat", mut m.buf) { continue }
+        let .Some(st) = parse_stat(m.buf.view_of()) else { continue }
+        let pid = digits(name, 0, name.len())
+        let slot = match known.get_cloned(pid) {
+            .Some(i) if m.procs[i].start == st.start => i
+            .Some(i) => { m.procs[i] = Proc { pid, start: st.start, ticks: st.ticks }; i }
+            .None => { m.procs.push(Proc { pid, start: st.start, ticks: st.ticks }); m.procs.len() - 1 }
+        }
+        // A new name means it started another program, maybe as another user.
+        if m.procs[slot].name != st.comm {
+            m.procs[slot].cmd = if slurp("/proc/$name/cmdline", mut m.buf) { parse_cmdline(m.buf.view_of()) } else { "" }
+            let uid = owner(name, mut m.buf)
+            m.procs[slot].user = m.users.get_cloned(uid) ?? "$uid"
+            m.procs[slot].name = st.comm.clone()
+        }
+        let was = m.procs[slot].ticks
+        let cpu = if secs > 0.0 && st.ticks > was { (st.ticks - was).to_f32() / HZ / secs } else { 0.0 }
+        m.procs[slot].ticks = st.ticks
+        m.procs[slot].cpu = cpu
+        m.procs[slot].hist.push(cpu, PROC_HISTORY)
+        m.procs[slot].ppid = st.ppid
+        m.procs[slot].state = st.state
+        m.procs[slot].nice = st.nice
+        m.procs[slot].threads = st.threads
+        m.procs[slot].rss = st.rss_pages * PAGE
+        m.procs[slot].seen = true
+    }
+    m.procs.retain { p => p.seen }
+}
+
+/// The user a process acts as, from its `Uid:` line (real, effective, ...).
+priv fn owner(pid: str, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    if !slurp("/proc/$pid/status", mut buf) { return 0 }
+    let b = buf.view_of()
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        if at + 4 < end && b[at..at + 4].eq("Uid:") {
+            at += 4
+            let _ = number(b, mut at, end)
+            return number(b, mut at, end)
+        }
+        at = end + 1
+    }
+    0
+}
+
+/// Whether `pid` is still the process that started at `start`.
+pub fn still_running(pid: u64, start: u64) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    if !slurp("/proc/$pid/stat", mut b) { return false }
+    match parse_stat(b.view_of()) { .Some(st) => st.start == start, .None => false }
+}
+
+/// The program file and folder of a process, empty where this user may not look.
+pub fn places(pid: u64) -> (str, str) needs { std.sys.Fs } {
+    (std.sys.Fs.read_link("/proc/$pid/exe") ?? "", std.sys.Fs.read_link("/proc/$pid/cwd") ?? "")
+}

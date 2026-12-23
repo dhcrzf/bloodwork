@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Puts bloodwork in ~/.local/bin and in the app launcher, for this user only.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bin/build
+install -Dm755 build/bloodwork "$HOME/.local/bin/bloodwork"
+install -Dm644 share/bloodwork.svg "$HOME/.local/share/icons/hicolor/scalable/apps/bloodwork.svg"
+mkdir -p "$HOME/.local/share/applications"
+sed "s#^Exec=.*#Exec=$HOME/.local/bin/bloodwork#" share/bloodwork.desktop > "$HOME/.local/share/applications/bloodwork.desktop"
+echo "Installed. Open Bloodwork from the app launcher, or run: bloodwork"

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Builds build/bloodwork, fetching the pinned dependencies first when they're missing.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PATH="$HOME/.blood/bin:$PATH"
+[ -d vendor/pkg/ui ] || bin/setup
+mkdir -p build
+blood build bloodwork.main -o build/bloodwork

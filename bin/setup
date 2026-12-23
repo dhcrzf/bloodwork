@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Fetches the two pinned dependencies into vendor/ (git-ignored):
+#   - Blood's own `ui` packages, as local workspace members. Fetched the usual way they don't build
+#     on Linux yet: https://github.com/anomalyco/blood/issues/229
+#   - wgpu-native, the Vulkan renderer `ui` draws with, kept here instead of /usr/local.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+BLOOD_TAG=v0.0.20
+BLOOD_COMMIT=aca318d
+WGPU_TAG=v29.0.1.1
+WGPU_SHA=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+
+[ "$(uname -sm)" = "Linux x86_64" ] || { echo "setup: only Linux x86_64 is supported" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+rm -rf vendor
+mkdir -p vendor/pkg
+
+echo "Fetching Blood $BLOOD_TAG ui packages..."
+git -c advice.detachedHead=false clone -q --depth 1 --filter=blob:none --sparse \
+  --branch "$BLOOD_TAG" https://github.com/anomalyco/blood "$tmp/blood"
+git -C "$tmp/blood" sparse-checkout set pkg/ui pkg/abi
+case "$(git -C "$tmp/blood" rev-parse HEAD)" in
+  "$BLOOD_COMMIT"*) ;;
+  *) echo "setup: $BLOOD_TAG no longer points at $BLOOD_COMMIT" >&2; exit 1 ;;
+esac
+cp -r "$tmp/blood/pkg/abi" "$tmp/blood/pkg/ui" vendor/pkg/
+cp "$tmp/blood/LICENSE" vendor/pkg/
+rm -rf vendor/pkg/ui/{android,ios,web,terminal,desktop,examples,inbox}
+find vendor/pkg -name '*_tests.blood' -delete
+find vendor/pkg -name package.blood -exec sed -i '/test_deps:/d; /Batch { name: "tests"/d' {} +
+# Their manifests name files from the root of Blood's repository; here that root is vendor/.
+find vendor/pkg -name package.blood -exec sed -i 's#"pkg/#"vendor/pkg/#g' {} +
+
+echo "Fetching wgpu-native $WGPU_TAG..."
+curl -fsSL -o "$tmp/wgpu.zip" \
+  "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_TAG/wgpu-linux-x86_64-release.zip"
+echo "$WGPU_SHA  $tmp/wgpu.zip" | sha256sum -c --quiet
+unzip -q "$tmp/wgpu.zip" -d "$tmp/wgpu"
+cp -r "$tmp/wgpu/include/webgpu" vendor/pkg/ui/linux/third_party/
+
+# Link it statically, so the finished program is one file that needs nothing in /usr/local.
+mkdir vendor/pkg/ui/linux/lib
+cp "$tmp/wgpu/lib/libwgpu_native.a" vendor/pkg/ui/linux/lib/
+sed -i 's#ld_flags: \["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"\]#lib_dirs: ["linux/lib"]#' vendor/pkg/ui/package.blood
+grep -q 'lib_dirs: \["linux/lib"\]' vendor/pkg/ui/package.blood || { echo "setup: could not point ui at wgpu-native" >&2; exit 1; }
+
+echo "Ready. Now run: bin/build"

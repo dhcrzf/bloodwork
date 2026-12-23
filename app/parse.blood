@@ -1,0 +1,251 @@
+/// `/proc` and `/sys` text, parsed. Every function here is pure and takes the bytes a file held;
+/// `sample.blood` does the reading.
+namespace bloodwork
+
+/// The end of the line that starts at `from`: its newline, or the end of `b`.
+pub fn line_end(b: [u8], from: u64) -> u64 {
+    for i in from..b.len() { if b[i] == '\n' { return i } }
+    b.len()
+}
+
+/// The next word of `b[at..end]` as a span, moving `at` past it. Empty when none is left.
+pub fn word(b: [u8], mut at: u64, end: u64) -> (u64, u64) {
+    while at < end && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+    let from = at
+    while at < end && b[at] != ' ' && b[at] != '\t' && b[at] != '\n' { at += 1 }
+    (from, at)
+}
+
+/// The decimal digits `b[from..to]` starts with, 0 when it starts with none.
+pub fn digits(b: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to {
+        if b[i] < '0' || b[i] > '9' { break }
+        n = n.wrapping_mul(10).wrapping_add((b[i] - '0').to_u64())
+    }
+    n
+}
+
+/// The next word as a number.
+pub fn number(b: [u8], mut at: u64, end: u64) -> u64 {
+    let (from, to) = word(b, mut at, end)
+    digits(b, from, to)
+}
+
+/// Text from bytes the kernel or another process wrote, without its trailing newline.
+pub fn text_of(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b).trim()
+}
+
+/// Busy and total ticks of one `cpu` line of `/proc/stat`.
+@derive(Copy, Eq, Show)
+pub struct Ticks { pub busy: u64 = 0, pub all: u64 = 0 }
+
+/// How busy a CPU was between two readings, 0 to 1.
+pub fn Ticks.since(now: Ticks, before: Ticks) -> f32 {
+    if now.all <= before.all || now.busy < before.busy { return 0.0 }
+    let f = (now.busy - before.busy).to_f32() / (now.all - before.all).to_f32()
+    if f > 1.0 { 1.0 } else { f }
+}
+
+/// `/proc/stat`'s CPU lines: the whole machine first, then each thread.
+pub fn parse_cpu(b: [u8]) -> Vec<Ticks> {
+    let out: Vec<Ticks> = []
+    let at: u64 = 0
+    while at + 3 < b.len() && b[at..at + 3].eq("cpu") {
+        let end = line_end(b, at)
+        let _ = word(b, mut at, end)
+        let t = Ticks {}
+        for field in 0..8u64 {
+            let n = number(b, mut at, end)
+            t.all += n
+            // Fields 3 and 4 are idle and waiting for a disk.
+            if field != 3 && field != 4 { t.busy += n }
+        }
+        out.push(t)
+        at = end + 1
+    }
+    out
+}
+
+/// The number on the `key:` line of `/proc/meminfo`, in bytes.
+pub fn parse_kb(b: [u8], key: str) -> u64 {
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        let k = key.len()
+        if at + k < end && b[at + k] == ':' && b[at..at + k].eq(key) {
+            at += k + 1
+            return number(b, mut at, end) * 1024
+        }
+        at = end + 1
+    }
+    0
+}
+
+/// What `/proc/<pid>/stat` says about a process.
+pub struct Stat {
+    pub comm: str
+    pub state: u8
+    pub ppid: u64
+    pub ticks: u64
+    pub nice: i64
+    pub threads: u64
+    pub start: u64
+    pub rss_pages: u64
+}
+
+/// The name lies between the first `(` and the last `)`, because a process may put `)` in it.
+pub fn parse_stat(b: [u8]) -> Option<Stat> {
+    let open = for i in 0..b.len() { if b[i] == '(' { break i } } else { return .None }
+    let close = b.len()
+    while close > open && b[close - 1] != ')' { close -= 1 }
+    if close <= open + 1 { return .None }
+    let at = close
+    let end = b.len()
+    let (s, e) = word(b, mut at, end)
+    if s == e { return .None }
+    let st = Stat { comm: text_of(b[open + 1..close - 1]), state: b[s], ppid: number(b, mut at, end), ticks: 0, nice: 0, threads: 0, start: 0, rss_pages: 0 }
+    for field in 5..25u64 {
+        let (from, to) = word(b, mut at, end)
+        match field {
+            14 | 15 => st.ticks += digits(b, from, to)
+            19 => st.nice = if from < to && b[from] == '-' { 0 - digits(b, from + 1, to).to_i64() } else { digits(b, from, to).to_i64() }
+            20 => st.threads = digits(b, from, to)
+            22 => st.start = digits(b, from, to)
+            24 => st.rss_pages = digits(b, from, to)
+            _ => {}
+        }
+    }
+    if st.threads == 0 { return .None }
+    .Some(st)
+}
+
+/// `/proc/<pid>/cmdline` with spaces between its arguments.
+pub fn parse_cmdline(b: [u8]) -> str {
+    let clean: Vec<u8> = [if c < ' ' { ' ' } else { c } for c in b]
+    text_of(clean)
+}
+
+/// Bytes received and sent in `/proc/net/dev`, summed over the interfaces `keep` accepts.
+pub fn parse_net(b: [u8], keep: Vec<str>) -> (u64, u64) {
+    let down: u64 = 0
+    let up: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        let (from, _) = word(b, mut at, end)
+        let colon = for i in from..end { if b[i] == ':' { break i } } else { at = end + 1; continue }
+        if keep.contains(text_of(b[from..colon])) {
+            at = colon + 1
+            down += number(b, mut at, end)
+            for _ in 0..7u64 { let _ = number(b, mut at, end) }
+            up += number(b, mut at, end)
+        }
+        at = end + 1
+    }
+    (down, up)
+}
+
+/// Bytes read and written in `/proc/diskstats`, summed over the whole disks in `keep`.
+pub fn parse_disks(b: [u8], keep: Vec<str>) -> (u64, u64) {
+    let read: u64 = 0
+    let wrote: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        let _ = number(b, mut at, end)
+        let _ = number(b, mut at, end)
+        let (from, to) = word(b, mut at, end)
+        if keep.contains(text_of(b[from..to])) {
+            let f = [number(b, mut at, end) for _ in 0..7u64]
+            // Sectors in this file are 512 bytes whatever the disk uses.
+            read += f[2] * 512
+            wrote += f[6] * 512
+        }
+        at = end + 1
+    }
+    (read, wrote)
+}
+
+/// Where each disk is mounted, from `/proc/mounts`: one path per device, the shortest.
+pub fn parse_mounts(b: [u8]) -> Vec<str> {
+    let devs: Vec<str> = []
+    let paths: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        let (df, dt) = word(b, mut at, end)
+        let (pf, pt) = word(b, mut at, end)
+        at = end + 1
+        if dt - df < 6 || !b[df..df + 5].eq("/dev/") { continue }
+        let dev = text_of(b[df..dt])
+        if dev.starts_with("/dev/loop") { continue }
+        // The kernel writes a space in a path as \040.
+        let path = text_of(b[pf..pt]).replace("\\040", " ")
+        match devs.find_index({ d => d == dev }) {
+            .Some(i) => { if path.len() < paths[i].len() { paths[i] = path } }
+            .None => { devs.push(dev); paths.push(path) }
+        }
+    }
+    paths
+}
+
+/// User names by uid, from `/etc/passwd`.
+pub fn parse_passwd(b: [u8]) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let end = line_end(b, at)
+        let colons = [i for i in at..end if b[i] == ':']
+        if colons.len() > 2 { out.insert(digits(b, colons[1] + 1, colons[2]), text_of(b[at..colons[0]])) }
+        at = end + 1
+    }
+    out
+}
+
+/// How many threads `0-15` or `0,2,4-7` names.
+pub fn parse_cpu_list(b: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+        let first = digits(b, at, b.len())
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' { at += 1 }
+        let last = first
+        if at < b.len() && b[at] == '-' {
+            at += 1
+            last = digits(b, at, b.len())
+            while at < b.len() && b[at] >= '0' && b[at] <= '9' { at += 1 }
+        }
+        if last >= first { n += last - first + 1 }
+        at += 1
+    }
+    n
+}
+
+/// `1536` as `1.5K`, in powers of 1024 and at most four characters of number.
+pub fn size(bytes: u64) -> str {
+    let units = ["B", "K", "M", "G", "T", "P"]
+    let x = bytes.to_f64()
+    let u: u64 = 0
+    while x >= 999.5 && u < 5 { x = x / 1024.0; u += 1 }
+    let s = ""
+    s.push_f64(x, if u == 0 || x >= 99.95 { 0 } else { 1 })
+    s.push(units[u])
+    s
+}
+
+/// `x` with `decimals` digits after the point.
+pub fn fixed(x: f32, decimals: u8) -> str {
+    let s = ""
+    s.push_f32(x, decimals)
+    s
+}
+
+/// Seconds as `42s`, `7m 12s`, `3h 20m` or `5d 4h`.
+pub fn span(secs: u64) -> str {
+    if secs < 60 { return "${secs}s" }
+    if secs < 3600 { return "${secs / 60}m ${secs % 60}s" }
+    if secs < 86400 { return "${secs / 3600}h ${secs % 3600 / 60}m" }
+    "${secs / 86400}d ${secs % 86400 / 3600}h"
+}

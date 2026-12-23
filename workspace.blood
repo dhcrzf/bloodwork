@@ -1,0 +1,3 @@
+Workspace {
+    members: ["app", "vendor/pkg/abi", "vendor/pkg/ui", "vendor/pkg/ui/app", "vendor/pkg/ui/authority", "vendor/pkg/ui/doc", "vendor/pkg/ui/handoff", "vendor/pkg/ui/render_plan", "vendor/pkg/ui/tokens"]
+}

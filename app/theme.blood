@@ -1,0 +1,71 @@
+/// The window's colors, taken from the desktop's Omarchy theme when there is one.
+namespace bloodwork
+
+pub struct Palette {
+    pub bg: ui.Color
+    /// A step up from the background: pressed-in controls and the selected row.
+    pub raised: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub dim: ui.Color
+    pub faint: ui.Color
+    pub cpu: ui.Color
+    pub mem: ui.Color
+    pub gpu: ui.Color
+    pub net: ui.Color
+    pub disk: ui.Color
+}
+
+/// The blood in bloodwork: what a theme without a real red gets for the CPU and for danger.
+const BLOOD: u32 = 0xF0384A
+
+/// `#RRGGBB` for `key` in a theme's `colors.toml`.
+pub fn theme_color(toml: str, key: str) -> Option<u32> {
+    for line in toml.lines() {
+        if !line.starts_with(key) { continue }
+        let rest = line[key.len()..].trim()
+        if !rest.starts_with("=") { continue }
+        let .Some(hash) = (try rest.find("#")).ok() else { return .None }
+        if rest.len() < hash + 7 { return .None }
+        let rgb: u32 = 0
+        for i in hash + 1..hash + 7 {
+            let c = rest.byte(i)
+            let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+            rgb = rgb * 16 + d.to_u32()
+        }
+        return .Some(rgb)
+    }
+    .None
+}
+
+/// How far a color is from gray, 0 to 255.
+pub fn chroma(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 255
+    let g = (rgb >> 8) & 255
+    let b = rgb & 255
+    std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+}
+
+pub fn Palette.from_theme(toml: str) -> Palette {
+    let pick = [theme_color(toml, "background") ?? 0x0E0D0F, theme_color(toml, "foreground") ?? 0xE6E1E3,
+        theme_color(toml, "red") ?? BLOOD, theme_color(toml, "blue") ?? 0x7FA8D9, theme_color(toml, "green") ?? 0x8FBF8A,
+        theme_color(toml, "cyan") ?? 0x86C5C9, theme_color(toml, "yellow") ?? 0xDDB878]
+    let bg = ui.Color.from_rgb(pick[0], 1.0)
+    let fg = ui.Color.from_rgb(pick[1], 1.0)
+    Palette {
+        bg
+        raised: ui.Color.over_srgb(bg, fg, 0.09)
+        line: ui.Color.over_srgb(bg, fg, 0.12)
+        text: fg
+        dim: ui.Color.over_srgb(bg, fg, 0.62)
+        faint: ui.Color.over_srgb(bg, fg, 0.36)
+        cpu: ui.Color.from_rgb(if chroma(pick[2]) < 48 { BLOOD } else { pick[2] }, 1.0)
+        mem: ui.Color.from_rgb(pick[3], 1.0)
+        gpu: ui.Color.from_rgb(pick[4], 1.0)
+        net: ui.Color.from_rgb(pick[5], 1.0)
+        disk: ui.Color.from_rgb(pick[6], 1.0)
+    }
+}
+
+/// From quiet to alarming as `f` goes from 0 to 1.
+pub fn Palette.heat(p: Palette, f: f32) -> ui.Color { ui.Color.mix_srgb(p.dim, p.cpu, ui.clamp01(f * 1.4)) }

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodwork
+Comment=See what this computer is doing
+Exec=bloodwork
+Icon=bloodwork
+Categories=System;Monitor;
+Keywords=top;htop;btop;process;cpu;memory;task manager;

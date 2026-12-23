@@ -1,0 +1,105 @@
+namespace bloodwork
+
+/// An app with `n` made-up processes, busiest first.
+fn sample_app(n: u64) -> App {
+    let m = Machine {}
+    for i in 0..n { m.procs.push(Proc { pid: 1000 + i, ppid: 1, start: 5, name: "job$i", user: "me", threads: 1, rss: (n - i) * 1048576, cpu: (n - i).to_f32() / 100.0 }) }
+    let s = App { m, pal: Palette.from_theme(""), w: 1360.0, h: 900.0 }
+    s.arrange()
+    s
+}
+
+/// The app and the messages its window sent. A test's input handler can't use services, so
+/// `send` handles them afterwards.
+struct Bench { s: App, inbox: Vec<Msg> = [] }
+
+fn send(mut w: ui.Scene<Msg>, mut b: Bench, ev: ui.Input) needs { std.sys.Fs, std.sys.Process } {
+    w.input_with(mut b, ev, { b, mut v => draw(b.s, mut v) }, { mut b, move msg, move cmds => b.inbox.push(move msg); cmds })
+    let was_typing = b.s.typing
+    for msg in std.mem.replace(mut b.inbox, []) {
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        b.s.on(msg.clone(), mut cmds)
+    }
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(b, mut sh, ui.OutlineText {}, { b, mut v => draw(b.s, mut v) })
+    if b.s.typing && !was_typing { send(mut w, mut b, .Focus { id: filter_id() }) }
+}
+
+fn press(mut w: ui.Scene<Msg>, mut b: Bench, key: ui.KeyIn) needs { std.sys.Fs, std.sys.Process } { send(mut w, mut b, .Key { key }) }
+
+test "clicking, scrolling, filtering and sorting the list" {
+    provide { std.sys.Host } {
+        let b = Bench { s: sample_app(200) }
+        let w = ui.Scene.open<Msg>(2048, b.s.w, b.s.h)
+        defer w.close()
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(b, mut sh, ui.OutlineText {}, { b, mut v => draw(b.s, mut v) })
+        let list_y = b.s.h - FOOT_H - Plan.of(b.s).list_h
+
+        // The third row.
+        send(mut w, mut b, .Down { x: 200.0, y: list_y + ROW_H * 2.5 })
+        send(mut w, mut b, .Up { x: 200.0, y: list_y + ROW_H * 2.5 })
+        assert (b.s.picked is .Some(k) && k.pid == 1002)
+
+        send(mut w, mut b, .Wheel { x: 200.0, y: list_y + 60.0, dy: 260.0 })
+        assert b.s.scroll == 260.0
+        send(mut w, mut b, .Wheel { x: 200.0, y: list_y + 60.0, dy: 1000000.0 })
+        assert b.s.scroll == 200.0 * ROW_H - Plan.of(b.s).list_h
+
+        // Typing goes to the filter, including letters that are shortcuts elsewhere.
+        press(mut w, mut b, .Char { ch: '/' })
+        assert b.s.typing
+        assert w.focused() == filter_id()
+        send(mut w, mut b, .Commit { text: "job19" })
+        assert b.s.filter == "job19" && b.s.rows.len() == 11 && b.s.scroll == 0.0
+        press(mut w, mut b, .Escape)
+        assert !b.s.typing && b.s.rows.len() == 200
+
+        press(mut w, mut b, .Char { ch: 'n' })
+        assert b.s.sort == .Name && b.s.m.procs[b.s.rows[1].ix].name == "job1"
+        press(mut w, mut b, .Char { ch: 'n' })
+        assert b.s.flipped && b.s.m.procs[b.s.rows[0].ix].name == "job99"
+    }
+}
+
+fn start_of(pid: u64) -> u64 needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    let read = try { std.sys.Fs.read_into("/proc/$pid/stat", mut raw)?; true } catch { std.sys.IoError { .. } => false }
+    match parse_stat(raw.view_of()) { .Some(st) if read => st.start, _ => 0 }
+}
+
+test "quitting a process asks first, and never signals a reused pid" {
+    provide { std.sys.Host } {
+        let child = std.sys.spawn_io(std.sys.Command { args: ["30"], ..std.sys.command("/usr/bin/sleep") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let pid = child.pid().to_u64()
+        let start = start_of(pid)
+
+        let b = Bench { s: sample_app(1) }
+        b.s.m.procs[0].pid = pid
+        b.s.m.procs[0].start = start + 1
+        let w = ui.Scene.open<Msg>(2048, b.s.w, b.s.h)
+        defer w.close()
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(b, mut sh, ui.OutlineText {}, { b, mut v => draw(b.s, mut v) })
+        press(mut w, mut b, .Down)
+        press(mut w, mut b, .Char { ch: 'x' })
+        assert b.s.asking == .Some(.End)
+        press(mut w, mut b, .Enter)
+        assert b.s.note.contains("already exited")
+        assert still_running(pid, start)
+
+        b.s.m.procs[0].start = start
+        b.s.picked = .None
+        press(mut w, mut b, .Down)
+        // Enter alone does nothing: the question has to be on screen.
+        press(mut w, mut b, .Enter)
+        assert still_running(pid, start)
+        press(mut w, mut b, .Char { ch: 'x' })
+        press(mut w, mut b, .Enter)
+        assert b.s.note.contains("Asked") && b.s.asking is .None
+        let gone = child.wait_within(2000000000) ?? .None
+        child.abort()
+        assert gone is .Some(_)
+    }
+}

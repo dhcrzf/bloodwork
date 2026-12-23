@@ -1,0 +1,216 @@
+/// What the window shows and how each message changes it.
+namespace bloodwork
+
+@derive(Copy, Eq, Show)
+pub enum Key { Cpu, Mem, Vram, Name, User, Pid, Threads }
+
+@derive(Copy, Eq, Show)
+pub enum Signal { End, Kill, Stop, Resume }
+
+pub fn Signal.number(s: Signal) -> i32 { match s { .End => 15, .Kill => 9, .Stop => 19, .Resume => 18 } }
+
+pub enum Msg {
+    Tick
+    Collect
+    Resized(ui.WindowInfo)
+    Sort(Key)
+    OpenFilter
+    KeepFilter
+    Filter(str)
+    Escape
+    Select(u64)
+    Move(i64)
+    Scroll(f32)
+    Tree
+    Kernel
+    Pause
+    Every(i64)
+    Ask(Signal)
+    Send(Signal)
+    Quit
+}
+
+/// A process list row: which process, and how deep in the tree.
+@derive(Copy, Eq, Show)
+pub struct Row { pub ix: u64, pub depth: u64 = 0 }
+
+/// The process the side panel shows. The start time tells it from a later one with its pid.
+pub struct Picked { pub pid: u64, pub start: u64, pub exe: str = "", pub cwd: str = "" }
+
+pub struct App {
+    pub m: Machine
+    pub pal: Palette
+    pub theme: str = ""
+    pub w: f32
+    pub h: f32
+    pub rows: Vec<Row> = []
+    pub sort: Key = .Cpu
+    pub flipped: bool = false
+    pub filter: str = ""
+    /// The filter box has the keyboard, so letters are text and not shortcuts.
+    pub typing: bool = false
+    pub tree: bool = false
+    pub kernel: bool = false
+    pub paused: bool = false
+    pub waiting: bool = false
+    pub every_ms: i64 = 1000
+    pub scroll: f32 = 0.0
+    pub picked: Option<Picked> = .None
+    pub asking: Option<Signal> = .None
+    pub note: str = ""
+}
+
+/// `kthreadd` and everything it started.
+pub fn Proc.is_kernel(p: Proc) -> bool { p.pid == 2 || p.ppid == 2 }
+
+pub fn Proc.matches(p: Proc, needle: str) -> bool {
+    needle.is_empty() || p.name.lower().contains(needle) || p.cmd.lower().contains(needle) || p.user.contains(needle) || "${p.pid}" == needle
+}
+
+/// Orders two processes by `key`, busiest or first in the alphabet at the top.
+pub fn Proc.order(a: Proc, b: Proc, key: Key) -> Ordering {
+    let first = match key {
+        .Cpu => if a.cpu > b.cpu { Ordering.Less } else if a.cpu < b.cpu { Ordering.Greater } else { Ordering.Equal }
+        .Mem => b.rss.cmp(a.rss)
+        .Vram => b.vram.cmp(a.vram)
+        .Threads => b.threads.cmp(a.threads)
+        .Name => a.name.lower().cmp(b.name.lower())
+        .User => a.user.cmp(b.user)
+        .Pid => a.pid.cmp(b.pid)
+    }
+    if first != .Equal { return first }
+    let next = b.rss.cmp(a.rss)
+    if next != .Equal { next } else { a.pid.cmp(b.pid) }
+}
+
+/// Rebuilds the visible rows from the filter, the sort and the tree switch.
+pub fn App.arrange(mut s: App) {
+    let needle = s.filter.trim().lower()
+    let picked = [Row { ix: i } for i in 0..s.m.procs.len() if (s.kernel || !s.m.procs[i].is_kernel()) && s.m.procs[i].matches(needle)]
+    picked.sort_by { a, b => s.m.procs[a.ix].order(s.m.procs[b.ix], s.sort) }
+    if s.flipped { picked.reverse() }
+    s.rows = if s.tree && needle.is_empty() { nest(s.m.procs, picked) } else { picked }
+    s.keep_in_range()
+}
+
+/// Puts each process under its parent, keeping `flat`'s order among siblings.
+pub fn nest(procs: Vec<Proc>, flat: Vec<Row>) -> Vec<Row> {
+    let shown: Set<u64> = Set.new()
+    for r in flat { let _ = shown.insert(procs[r.ix].pid) }
+    let kids: Map<u64, Vec<u64>> = Map.new()
+    // Read from the end of a stack, so the last sibling goes on first.
+    let stack: Vec<Row> = []
+    for k in 0..flat.len() {
+        let r = flat[flat.len() - 1 - k]
+        let p = procs[r.ix]
+        if shown.contains(p.ppid) && p.ppid != p.pid { kids.push_entry(p.ppid, r.ix) } else { stack.push(r) }
+    }
+    let out: Vec<Row> = []
+    while (try stack.pop()).ok() is .Some(r) {
+        out.push(r)
+        if kids.get_cloned(procs[r.ix].pid) is .Some(under) {
+            for ix in under { stack.push(Row { ix, depth: r.depth + 1 }) }
+        }
+    }
+    out
+}
+
+pub fn App.keep_in_range(mut s: App) {
+    let most = s.rows.len().to_f32() * ROW_H - Plan.of(s).list_h
+    s.scroll = std.f32.max(0.0, std.f32.min(s.scroll, most))
+}
+
+/// The picked process in this reading, `None` once it has exited.
+pub fn App.picked_index(s: App) -> Option<u64> {
+    let .Some(k) = s.picked else { return .None }
+    s.m.procs.find_index({ p => p.pid == k.pid && p.start == k.start })
+}
+
+priv fn App.pick(mut s: App, ix: u64) needs { std.sys.Fs } {
+    let (exe, cwd) = places(s.m.procs[ix].pid)
+    s.picked = .Some(Picked { pid: s.m.procs[ix].pid, start: s.m.procs[ix].start, exe, cwd })
+    s.asking = .None
+}
+
+/// Moves the selection `by` rows and scrolls it into view.
+pub fn App.step(mut s: App, by: i64) needs { std.sys.Fs } {
+    if s.rows.len() == 0 { return }
+    let at = match s.picked_index() {
+        .Some(ix) => match s.rows.find_index({ r => r.ix == ix }) { .Some(i) => i.to_i64() + by, .None => 0 }
+        .None => 0
+    }
+    let last = s.rows.len().to_i64() - 1
+    let to = if at < 0 { 0u64 } else if at > last { last.to_u64() } else { at.to_u64() }
+    let row = s.rows[to]
+    s.pick(row.ix)
+    let y = to.to_f32() * ROW_H
+    let view = Plan.of(s).list_h
+    if y < s.scroll { s.scroll = y } else if y + ROW_H > s.scroll + view { s.scroll = y + ROW_H - view }
+    s.keep_in_range()
+}
+
+/// Signals the picked process, unless its pid now belongs to another one.
+priv fn App.signal(mut s: App, sig: Signal) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(ix) = s.picked_index() else { return }
+    let p = s.m.procs[ix]
+    let who = "${p.name} (${p.pid})"
+    let said = if !still_running(p.pid, p.start) { "$who has already exited" } else {
+        try {
+            std.sys.Process.kill(p.pid, sig.number())?
+            match sig { .End => "Asked $who to quit", .Kill => "Force quit $who", .Stop => "Paused $who", .Resume => "Resumed $who" }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EPERM { "$who belongs to ${p.user}, so you can't signal it" } else { "Couldn't signal $who (error $code)" }
+        }
+    }
+    s.note = said
+    s.asking = .None
+}
+
+pub fn App.take(mut s: App, move m: Machine) {
+    if m.theme != s.theme {
+        s.theme = m.theme.clone()
+        s.pal = Palette.from_theme(s.theme)
+    }
+    s.m = move m
+    if s.picked_index() is .None { s.asking = .None }
+    s.arrange()
+}
+
+/// Everything but `Tick` and `Collect`, which talk to the sampler and live in `main`.
+pub fn App.on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .Tick | .Collect => {}
+        .Resized(info) => { s.w = info.w; s.h = info.h; s.keep_in_range() }
+        .Sort(k) => {
+            s.flipped = if s.sort == k { !s.flipped } else { false }
+            s.sort = k
+            s.scroll = 0.0
+            s.arrange()
+        }
+        .OpenFilter => { s.typing = true; cmds.focus(filter_id()) }
+        .KeepFilter => s.typing = false
+        .Filter(t) => { s.filter = move t; s.scroll = 0.0; s.arrange() }
+        // One step back at a time: the question, the filter, then the selection.
+        .Escape => {
+            if s.asking is .Some(_) { s.asking = .None }
+            else if s.typing || !s.filter.is_empty() { s.typing = false; s.filter = ""; s.arrange() }
+            else { s.picked = .None; s.keep_in_range() }
+        }
+        .Select(pid) => {
+            s.typing = false
+            s.note = ""
+            let again = if s.picked is .Some(k) { k.pid == pid } else { false }
+            if again { s.picked = .None } else if s.m.procs.find_index({ p => p.pid == pid }) is .Some(ix) { s.pick(ix) }
+            s.keep_in_range()
+        }
+        .Move(by) => s.step(by)
+        .Scroll(dy) => { s.scroll += dy; s.keep_in_range() }
+        .Tree => { s.tree = !s.tree; s.arrange() }
+        .Kernel => { s.kernel = !s.kernel; s.arrange() }
+        .Pause => s.paused = !s.paused
+        .Every(ms) => s.every_ms = ms
+        .Ask(sig) => if s.picked_index() is .Some(_) { s.asking = .Some(sig) }
+        .Send(sig) => s.signal(sig)
+        .Quit => cmds.quit()
+    }
+}

@@ -1,0 +1,90 @@
+namespace bloodwork
+
+test "cpu lines give busy share between two readings" {
+    let a = parse_cpu(b"cpu  10 0 10 80 0 0 0 0 0 0\ncpu0 10 0 10 80 0 0 0 0 0 0\nintr 5\n")
+    let b = parse_cpu(b"cpu  40 0 10 150 0 0 0 0 0 0\ncpu0 10 0 10 90 0 0 0 0 0 0\nintr 5\n")
+    assert a.len() == 2 && b.len() == 2
+    assert b[0].since(a[0]) == 0.3
+    assert b[1].since(a[1]) == 0.0
+    // A counter that went backwards reads as idle.
+    assert a[0].since(b[0]) == 0.0
+}
+
+test "a process name may hold spaces and brackets" {
+    let .Some(st) = parse_stat(b"42 (a) R 1 (x) S 7 1 1 0 -1 4 0 0 0 0 30 12 0 0 20 -5 9 0 1234 999 77 18446744073709551615 1 1") else { fail std.NotFound {} }
+    assert st.comm == "a) R 1 (x"
+    assert st.state == 'S' && st.ppid == 7
+    assert st.ticks == 42 && st.nice == -5 && st.threads == 9
+    assert st.start == 1234 && st.rss_pages == 77
+}
+
+test "a damaged stat line is skipped" {
+    assert parse_stat(b"") is .None
+    assert parse_stat(b"42 (sh") is .None
+    assert parse_stat(b"42 (sh)") is .None
+    assert parse_stat(b"42 (sh) S 1 2") is .None
+}
+
+test "meminfo keys match whole names" {
+    let b = b"SwapCached:       5 kB\nCached:          20 kB\nTotal: 7 kB\n"
+    assert parse_kb(b, "Cached") == 20480
+    assert parse_kb(b, "Missing") == 0
+}
+
+test "network counters sum the chosen interfaces" {
+    let text = "Inter-| Receive | Transmit\n face |bytes packets\n    lo: 9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0\n  eno2: 100 1 0 0 0 0 0 0 30 1 0 0 0 0 0 0\n wlan0:5 1 0 0 0 0 0 0 7 1 0 0 0 0 0 0\n"
+    assert parse_net(text, ["eno2", "wlan0"]) == (105, 37)
+    assert parse_net(text, []) == (0, 0)
+}
+
+test "disk counters sum whole disks and skip partitions" {
+    let text = " 259 0 nvme0n1 10 0 4 0 20 0 6 0 0 0 0\n 259 1 nvme0n1p1 10 0 4 0 20 0 6 0 0 0 0\n"
+    assert parse_disks(text, ["nvme0n1"]) == (2048, 3072)
+}
+
+test "each disk is listed once, by its shortest mount" {
+    let text = "/dev/mapper/root /home btrfs rw 0 0\n/dev/mapper/root / btrfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sda2 /mnt/my\\040disk ntfs3 rw 0 0\n/dev/loop0 /snap/x squashfs ro 0 0\n"
+    assert parse_mounts(text) == ["/", "/mnt/my disk"]
+}
+
+test "users, cpu lists and command lines" {
+    let users = parse_passwd(b"root:x:0:0::/root:/bin/sh\nbad\ndan:x:1000:1000::/home/dan:/bin/sh\n")
+    assert users.get_cloned(1000) == .Some("dan") && users.len() == 2
+    assert parse_cpu_list(b"0-15\n") == 16
+    assert parse_cpu_list(b"0,2,4-7\n") == 6
+    assert parse_cpu_list(b"") == 0
+    assert parse_cmdline(b"/bin/sh\0-c\0echo hi\0") == "/bin/sh -c echo hi"
+}
+
+test "sizes and spans read short" {
+    assert size(0) == "0B" && size(1023) == "1.0K" && size(1536) == "1.5K"
+    assert size(65560172 * 1024) == "62.5G" && size(150 * 1024 * 1024) == "150M"
+    assert span(42) == "42s" && span(432) == "7m 12s" && span(12000) == "3h 20m" && span(446400) == "5d 4h"
+}
+
+test "cpu names lose their trademarks" {
+    assert short_cpu("13th Gen Intel(R) Core(TM) i9-13900K") == "Core i9-13900K"
+    assert short_cpu("AMD Ryzen 9 7950X 16-Core Processor") == "AMD Ryzen 9 7950X"
+    assert short_cpu("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz") == "Xeon E5-2680 v4"
+}
+
+test "theme colors come from their own key" {
+    let toml = "mode = \"dark\"\nred = \"#FF8000\"\nred_dim = \"#111111\"\nblue = \"nope\"\n"
+    assert theme_color(toml, "red") == .Some(0xFF8000)
+    assert theme_color(toml, "blue") is .None
+    assert chroma(0xFF8000) == 255 && chroma(0x808080) == 0
+}
+
+test "the tree keeps the sort order and loses nobody" {
+    let procs: Vec<Proc> = [Proc { pid: 1 }, Proc { pid: 5, ppid: 1 }, Proc { pid: 6, ppid: 1 }, Proc { pid: 7, ppid: 6 }, Proc { pid: 9, ppid: 400 }]
+    let flat: Vec<Row> = [Row { ix: 4 }, Row { ix: 3 }, Row { ix: 2 }, Row { ix: 1 }, Row { ix: 0 }]
+    let rows = nest(procs, flat)
+    assert [procs[r.ix].pid for r in rows] == [9, 1, 6, 7, 5]
+    assert [r.depth for r in rows] == [0, 0, 1, 2, 1]
+}
+
+test "clipping counts characters, not bytes" {
+    assert clip("abc", 3) == "abc" && clip("abcd", 3) == "ab…"
+    assert clip("éééé", 4) == "éééé" && clip("éééé", 2) == "é…"
+    assert clip("abc", 0) == ""
+}

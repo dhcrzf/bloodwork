@@ -1,0 +1,14 @@
+/// `bloodwork`: a system monitor in a window.
+Package {
+    name: "bloodwork"
+    entry: "bloodwork.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+    ]
+    ffi: Ffi {
+        symbols: ["bw_*"]
+        linux: Link { c_sources: ["native/host.c"], c_flags: ["-std=gnu23", "-Wall", "-Wextra"] }
+    }
+}
